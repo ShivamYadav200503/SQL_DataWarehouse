@@ -1,17 +1,15 @@
 /*
 ===============================================================================
-Quality Checks: Silver Layer
+Data Quality Checks: Silver Layer
 ===============================================================================
 WHAT THIS DOES:
-    Validates data integrity, standardization, and business rules across all 6
-    Silver tables after `EXEC silver.load_silver;`. Every assertion query should
-    return 0 anomalous rows; domain distribution checks confirm standardized
-    values only.
+    Runs comprehensive data quality assertions across all 6 Silver tables to
+    verify primary-key uniqueness, NULL constraints, whitespace trimming,
+    code standardization, date ordering, and sales math reconciliation.
 
 WHY THIS MATTERS:
-    Catches primary-key duplicates, unstripped whitespace, unmapped domain codes,
-    broken date ordering, or mismatched `sales = quantity * price` math before
-    data flows into Gold Star Schema views.
+    Ensures every Silver transformation rule succeeded before data enters Gold
+    views and materialized Star Schema tables.
 ===============================================================================
 */
 
@@ -21,60 +19,106 @@ GO
 -- ============================================================================
 -- 1. silver.crm_cust_info
 -- ============================================================================
--- Expect 0 rows: no NULL or duplicate customer primary keys
-SELECT 'crm_cust_info_pk_issues' AS check_name, COUNT(*) AS issue_count
-FROM (
-    SELECT cst_id
-    FROM silver.crm_cust_info
-    GROUP BY cst_id
-    HAVING COUNT(*) > 1 OR cst_id IS NULL
-) t;
 
--- Expect 0 rows: no leading/trailing spaces in keys or names
-SELECT 'crm_cust_info_whitespace' AS check_name, COUNT(*) AS issue_count
+-- Check: Duplicate or NULL customer primary keys (cst_id)
+-- Expected Result: No rows returned
+SELECT
+    cst_id,
+    COUNT(*) AS row_count
+FROM silver.crm_cust_info
+GROUP BY cst_id
+HAVING COUNT(*) > 1 OR cst_id IS NULL;
+
+-- Check: Unwanted leading/trailing spaces in key or customer names
+-- Expected Result: No rows returned
+SELECT
+    cst_id,
+    cst_key,
+    cst_firstname,
+    cst_lastname
 FROM silver.crm_cust_info
 WHERE cst_key != TRIM(cst_key)
    OR cst_firstname != TRIM(cst_firstname)
    OR cst_lastname != TRIM(cst_lastname);
 
--- Expect only standardized values: Single, Married, n/a | Male, Female, n/a
+-- Check: Domain standardization for marital status and gender
+-- Expected Result: Only standardized labels ('Married', 'Single', 'n/a' | 'Female', 'Male', 'n/a')
 SELECT DISTINCT cst_marital_status FROM silver.crm_cust_info ORDER BY cst_marital_status;
 SELECT DISTINCT cst_gndr FROM silver.crm_cust_info ORDER BY cst_gndr;
 
 -- ============================================================================
 -- 2. silver.crm_prd_info
 -- ============================================================================
--- Expect 0 rows: unique non-null product IDs
-SELECT 'crm_prd_info_pk_issues' AS check_name, COUNT(*) AS issue_count
-FROM (
-    SELECT prd_id
-    FROM silver.crm_prd_info
-    GROUP BY prd_id
-    HAVING COUNT(*) > 1 OR prd_id IS NULL
-) t;
 
--- Expect 0 rows: no whitespace, no negative/NULL costs, no inverted date ranges
-SELECT 'crm_prd_info_data_issues' AS check_name, COUNT(*) AS issue_count
+-- Check: Duplicate or NULL product primary keys (prd_id)
+-- Expected Result: No rows returned
+SELECT
+    prd_id,
+    COUNT(*) AS row_count
+FROM silver.crm_prd_info
+GROUP BY prd_id
+HAVING COUNT(*) > 1 OR prd_id IS NULL;
+
+-- Check: Unwanted spaces in product name, category ID, or product key
+-- Expected Result: No rows returned
+SELECT
+    prd_id,
+    cat_id,
+    prd_key,
+    prd_nm
 FROM silver.crm_prd_info
 WHERE prd_nm != TRIM(prd_nm)
-   OR prd_cost < 0
-   OR prd_cost IS NULL
-   OR prd_end_dt < prd_start_dt;
+   OR cat_id != TRIM(cat_id)
+   OR prd_key != TRIM(prd_key);
 
--- Expect only: Mountain, Road, Other Sales, Touring, n/a
+-- Check: NULL or negative product cost
+-- Expected Result: No rows returned
+SELECT
+    prd_id,
+    prd_key,
+    prd_cost
+FROM silver.crm_prd_info
+WHERE prd_cost < 0 OR prd_cost IS NULL;
+
+-- Check: Invalid date order (end date earlier than start date)
+-- Expected Result: No rows returned
+SELECT
+    prd_id,
+    prd_key,
+    prd_start_dt,
+    prd_end_dt
+FROM silver.crm_prd_info
+WHERE prd_end_dt < prd_start_dt;
+
+-- Check: Domain standardization for product line
+-- Expected Result: Only 'Mountain', 'Road', 'Other Sales', 'Touring', 'n/a'
 SELECT DISTINCT prd_line FROM silver.crm_prd_info ORDER BY prd_line;
 
 -- ============================================================================
 -- 3. silver.crm_sales_details
 -- ============================================================================
--- Expect 0 rows: order date must not exceed ship or due dates
-SELECT 'crm_sales_date_order_issues' AS check_name, COUNT(*) AS issue_count
+
+-- Check: Invalid date order (order date after ship or due date, or ship after due date)
+-- Expected Result: No rows returned
+SELECT
+    sls_ord_num,
+    sls_prd_key,
+    sls_order_dt,
+    sls_ship_dt,
+    sls_due_dt
 FROM silver.crm_sales_details
 WHERE sls_order_dt > sls_ship_dt
-   OR sls_order_dt > sls_due_dt;
+   OR sls_order_dt > sls_due_dt
+   OR sls_ship_dt > sls_due_dt;
 
--- Expect 0 rows: sales must equal quantity * price and all three must be positive non-null
-SELECT 'crm_sales_math_issues' AS check_name, COUNT(*) AS issue_count
+-- Check: Sales consistency (sales != quantity * price, or NULL/non-positive values)
+-- Expected Result: No rows returned
+SELECT
+    sls_ord_num,
+    sls_prd_key,
+    sls_sales,
+    sls_quantity,
+    sls_price
 FROM silver.crm_sales_details
 WHERE sls_sales != sls_quantity * sls_price
    OR sls_sales IS NULL
@@ -87,35 +131,60 @@ WHERE sls_sales != sls_quantity * sls_price
 -- ============================================================================
 -- 4. silver.erp_cust_az12
 -- ============================================================================
--- Expect 0 rows: no unstripped 'NAS' prefixes and no future birthdates
-SELECT 'erp_cust_az12_issues' AS check_name, COUNT(*) AS issue_count
+
+-- Check: Unstripped 'NAS' prefixes, NULL customer IDs, or future birthdates
+-- Expected Result: No rows returned
+SELECT
+    cid,
+    bdate,
+    gen
 FROM silver.erp_cust_az12
-WHERE cid LIKE 'NAS%'
+WHERE cid IS NULL
+   OR cid LIKE 'NAS%'
    OR bdate > GETDATE();
 
--- Expect only: Female, Male, n/a
+-- Check: Domain standardization for ERP gender
+-- Expected Result: Only 'Female', 'Male', 'n/a'
 SELECT DISTINCT gen FROM silver.erp_cust_az12 ORDER BY gen;
 
 -- ============================================================================
 -- 5. silver.erp_loc_a101
 -- ============================================================================
--- Expect 0 rows: no hyphens left in cid
-SELECT 'erp_loc_a101_hyphen_issues' AS check_name, COUNT(*) AS issue_count
-FROM silver.erp_loc_a101
-WHERE cid LIKE '%-%';
 
--- Expect normalized country names (no 'DE', 'US', 'USA', or blank strings)
+-- Check: Unstripped hyphens in cid, NULL cid, unmapped country codes, or stray spaces
+-- Expected Result: No rows returned
+SELECT
+    cid,
+    cntry
+FROM silver.erp_loc_a101
+WHERE cid IS NULL
+   OR cid LIKE '%-%'
+   OR cntry IS NULL
+   OR cntry != TRIM(cntry)
+   OR cntry IN ('', 'DE', 'US', 'USA');
+
+-- Check: Standardized country list
+-- Expected Result: Clean full country names and 'n/a'
 SELECT DISTINCT cntry FROM silver.erp_loc_a101 ORDER BY cntry;
 
 -- ============================================================================
 -- 6. silver.erp_px_cat_g1v2
 -- ============================================================================
--- Expect 0 rows: no leading/trailing spaces in category hierarchy
-SELECT 'erp_px_cat_g1v2_whitespace' AS check_name, COUNT(*) AS issue_count
+
+-- Check: Unwanted spaces in category hierarchy attributes
+-- Expected Result: No rows returned
+SELECT
+    id,
+    cat,
+    subcat,
+    maintenance
 FROM silver.erp_px_cat_g1v2
-WHERE cat != TRIM(cat)
+WHERE id != TRIM(id)
+   OR cat != TRIM(cat)
    OR subcat != TRIM(subcat)
    OR maintenance != TRIM(maintenance);
 
+-- Check: Maintenance flag domain values
+-- Expected Result: Only 'No', 'Yes'
 SELECT DISTINCT maintenance FROM silver.erp_px_cat_g1v2 ORDER BY maintenance;
 GO

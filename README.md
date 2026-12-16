@@ -126,8 +126,7 @@ erDiagram
 ├── docs/
 │   ├── architecture.md           # Layer responsibilities, ETL flow, and constraints
 │   ├── data_catalog.md           # Full column catalog for Gold views, tables, and audit log
-│   ├── naming_conventions.md     # Naming standards for objects, keys, indexes, and procs
-│   └── LEARNING_NOTES.md         # Plain-English design notes and 15 interview Q&As
+│   └── naming_conventions.md     # Naming standards for objects, keys, indexes, and procs
 ├── scripts/
 │   ├── init_database.sql         # Recreates DataWarehouse DB + bronze/silver/gold/dwh_audit schemas
 │   ├── run_full_etl.sql          # Master procedure dbo.run_full_etl

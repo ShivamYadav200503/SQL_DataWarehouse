@@ -22,3 +22,6 @@ desktop.ini
 # IDE directories
 .vscode/
 .idea/
+
+# Personal notes (keep local only)
+docs/LEARNING_NOTES.md

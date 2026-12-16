@@ -6,8 +6,8 @@ WHAT THIS DOES:
     Defines `silver.load_silver`, which truncates and reloads all 6 Silver
     tables from their corresponding Bronze landing tables while applying
     deduplication, trimming, code normalization, date conversion, financial
-    reconciliation, and key alignment. Logs per-table and batch load durations
-    and wraps execution in `TRY...CATCH` with re-throw.
+    reconciliation, and key alignment. Writes one audit row per table to
+    `dwh_audit.etl_log` and records failures in `TRY...CATCH`.
 
 WHY THIS MATTERS:
     Source CRM and ERP files contain dirty operational artifacts (duplicate
@@ -15,7 +15,7 @@ WHY THIS MATTERS:
     with '0' or malformed lengths, missing/negative sales or prices,
     overlapping product histories, and mismatched customer key formats).
     Cleaning and conforming them once in Silver keeps Gold star-schema views
-    simple, fast, and reliable.
+    and tables simple, fast, and reliable.
 
 USAGE:
     EXEC silver.load_silver;
@@ -26,6 +26,7 @@ USE DataWarehouse;
 GO
 
 CREATE OR ALTER PROCEDURE silver.load_silver
+    @run_id UNIQUEIDENTIFIER = NULL
 AS
 BEGIN
     SET NOCOUNT ON;
@@ -34,12 +35,20 @@ BEGIN
         @start_time       DATETIME2,
         @end_time         DATETIME2,
         @batch_start_time DATETIME2,
-        @batch_end_time   DATETIME2;
+        @batch_end_time   DATETIME2,
+        @rows_loaded      INT,
+        @current_table    NVARCHAR(100),
+        @err_msg          NVARCHAR(MAX),
+        @err_num          INT,
+        @err_state        INT,
+        @err_line         INT;
+
+    SET @run_id = ISNULL(@run_id, NEWID());
 
     BEGIN TRY
         SET @batch_start_time = SYSDATETIME();
         PRINT '================================================';
-        PRINT 'Loading Silver Layer';
+        PRINT 'Loading Silver Layer (run_id: ' + CAST(@run_id AS NVARCHAR(36)) + ')';
         PRINT '================================================';
 
         -- ====================================================================
@@ -59,11 +68,12 @@ BEGIN
         --       customer IDs from historical updates; Gold dim_customers needs
         --       exactly one clean row per customer primary key.
         -- --------------------------------------------------------------------
+        SET @current_table = 'silver.crm_cust_info';
         SET @start_time = SYSDATETIME();
-        PRINT '>> Truncating Table: silver.crm_cust_info';
+        PRINT '>> Truncating Table: ' + @current_table;
         TRUNCATE TABLE silver.crm_cust_info;
 
-        PRINT '>> Inserting Data Into: silver.crm_cust_info';
+        PRINT '>> Inserting Data Into: ' + @current_table;
         INSERT INTO silver.crm_cust_info (
             cst_id,
             cst_key,
@@ -100,7 +110,10 @@ BEGIN
             WHERE cst_id IS NOT NULL   -- Exclude corrupt source rows lacking primary key
         ) AS ranked_customers
         WHERE flag_last = 1;           -- Keep only the latest record per customer
+        SET @rows_loaded = @@ROWCOUNT;
         SET @end_time = SYSDATETIME();
+        EXEC dwh_audit.usp_log_etl @run_id, 'silver', @current_table, @rows_loaded, @start_time, @end_time, 'SUCCESS', NULL;
+        PRINT '>> Rows Loaded  : ' + CAST(@rows_loaded AS NVARCHAR(20));
         PRINT '>> Load Duration: ' + CAST(DATEDIFF(MILLISECOND, @start_time, @end_time) AS NVARCHAR(20)) + ' ms';
         PRINT '>> -------------';
 
@@ -117,11 +130,12 @@ BEGIN
         --       creates clean, non-overlapping validity intervals where NULL
         --       identifies the active product version.
         -- --------------------------------------------------------------------
+        SET @current_table = 'silver.crm_prd_info';
         SET @start_time = SYSDATETIME();
-        PRINT '>> Truncating Table: silver.crm_prd_info';
+        PRINT '>> Truncating Table: ' + @current_table;
         TRUNCATE TABLE silver.crm_prd_info;
 
-        PRINT '>> Inserting Data Into: silver.crm_prd_info';
+        PRINT '>> Inserting Data Into: ' + @current_table;
         INSERT INTO silver.crm_prd_info (
             prd_id,
             cat_id,
@@ -157,7 +171,10 @@ BEGIN
                 ) AS DATE
             ) AS prd_end_dt -- End date is 1 day before next version's start date; NULL marks current product
         FROM bronze.crm_prd_info;
+        SET @rows_loaded = @@ROWCOUNT;
         SET @end_time = SYSDATETIME();
+        EXEC dwh_audit.usp_log_etl @run_id, 'silver', @current_table, @rows_loaded, @start_time, @end_time, 'SUCCESS', NULL;
+        PRINT '>> Rows Loaded  : ' + CAST(@rows_loaded AS NVARCHAR(20));
         PRINT '>> Load Duration: ' + CAST(DATEDIFF(MILLISECOND, @start_time, @end_time) AS NVARCHAR(20)) + ' ms';
         PRINT '>> -------------';
 
@@ -173,11 +190,12 @@ BEGIN
         --       (which fail direct DATE casts), negative prices, NULL sales,
         --       and inconsistent totals that would corrupt revenue reporting.
         -- --------------------------------------------------------------------
+        SET @current_table = 'silver.crm_sales_details';
         SET @start_time = SYSDATETIME();
-        PRINT '>> Truncating Table: silver.crm_sales_details';
+        PRINT '>> Truncating Table: ' + @current_table;
         TRUNCATE TABLE silver.crm_sales_details;
 
-        PRINT '>> Inserting Data Into: silver.crm_sales_details';
+        PRINT '>> Inserting Data Into: ' + @current_table;
         INSERT INTO silver.crm_sales_details (
             sls_ord_num,
             sls_prd_key,
@@ -228,7 +246,10 @@ BEGIN
                 ELSE sls_price
             END AS sls_price     -- Derive positive unit price from sales/quantity when missing or negative
         FROM bronze.crm_sales_details;
+        SET @rows_loaded = @@ROWCOUNT;
         SET @end_time = SYSDATETIME();
+        EXEC dwh_audit.usp_log_etl @run_id, 'silver', @current_table, @rows_loaded, @start_time, @end_time, 'SUCCESS', NULL;
+        PRINT '>> Rows Loaded  : ' + CAST(@rows_loaded AS NVARCHAR(20));
         PRINT '>> Load Duration: ' + CAST(DATEDIFF(MILLISECOND, @start_time, @end_time) AS NVARCHAR(20)) + ' ms';
         PRINT '>> -------------';
 
@@ -248,11 +269,12 @@ BEGIN
         --       joining against CRM `cst_key` ('AW000...'), future birthdates are
         --       data entry errors, and gender values mix full words and codes.
         -- --------------------------------------------------------------------
+        SET @current_table = 'silver.erp_cust_az12';
         SET @start_time = SYSDATETIME();
-        PRINT '>> Truncating Table: silver.erp_cust_az12';
+        PRINT '>> Truncating Table: ' + @current_table;
         TRUNCATE TABLE silver.erp_cust_az12;
 
-        PRINT '>> Inserting Data Into: silver.erp_cust_az12';
+        PRINT '>> Inserting Data Into: ' + @current_table;
         INSERT INTO silver.erp_cust_az12 (
             cid,
             bdate,
@@ -273,7 +295,10 @@ BEGIN
                 ELSE 'n/a'
             END AS gen    -- Standardize mixed gender codes/labels and blanks to 'Male'/'Female'/'n/a'
         FROM bronze.erp_cust_az12;
+        SET @rows_loaded = @@ROWCOUNT;
         SET @end_time = SYSDATETIME();
+        EXEC dwh_audit.usp_log_etl @run_id, 'silver', @current_table, @rows_loaded, @start_time, @end_time, 'SUCCESS', NULL;
+        PRINT '>> Rows Loaded  : ' + CAST(@rows_loaded AS NVARCHAR(20));
         PRINT '>> Load Duration: ' + CAST(DATEDIFF(MILLISECOND, @start_time, @end_time) AS NVARCHAR(20)) + ' ms';
         PRINT '>> -------------';
 
@@ -285,11 +310,12 @@ BEGIN
         -- WHY : ERP location IDs embed a hyphen that breaks joins to CRM
         --       `cst_key`, and country values mix ISO codes with full names.
         -- --------------------------------------------------------------------
+        SET @current_table = 'silver.erp_loc_a101';
         SET @start_time = SYSDATETIME();
-        PRINT '>> Truncating Table: silver.erp_loc_a101';
+        PRINT '>> Truncating Table: ' + @current_table;
         TRUNCATE TABLE silver.erp_loc_a101;
 
-        PRINT '>> Inserting Data Into: silver.erp_loc_a101';
+        PRINT '>> Inserting Data Into: ' + @current_table;
         INSERT INTO silver.erp_loc_a101 (
             cid,
             cntry
@@ -303,7 +329,10 @@ BEGIN
                 ELSE TRIM(cntry)
             END AS cntry -- Standardize country codes and whitespace-only values
         FROM bronze.erp_loc_a101;
+        SET @rows_loaded = @@ROWCOUNT;
         SET @end_time = SYSDATETIME();
+        EXEC dwh_audit.usp_log_etl @run_id, 'silver', @current_table, @rows_loaded, @start_time, @end_time, 'SUCCESS', NULL;
+        PRINT '>> Rows Loaded  : ' + CAST(@rows_loaded AS NVARCHAR(20));
         PRINT '>> Load Duration: ' + CAST(DATEDIFF(MILLISECOND, @start_time, @end_time) AS NVARCHAR(20)) + ' ms';
         PRINT '>> -------------';
 
@@ -314,11 +343,12 @@ BEGIN
         -- WHY : Ensures clean, exact category/subcategory/maintenance values
         --       for Gold product enrichment and adds `dwh_create_date` lineage.
         -- --------------------------------------------------------------------
+        SET @current_table = 'silver.erp_px_cat_g1v2';
         SET @start_time = SYSDATETIME();
-        PRINT '>> Truncating Table: silver.erp_px_cat_g1v2';
+        PRINT '>> Truncating Table: ' + @current_table;
         TRUNCATE TABLE silver.erp_px_cat_g1v2;
 
-        PRINT '>> Inserting Data Into: silver.erp_px_cat_g1v2';
+        PRINT '>> Inserting Data Into: ' + @current_table;
         INSERT INTO silver.erp_px_cat_g1v2 (
             id,
             cat,
@@ -331,7 +361,10 @@ BEGIN
             TRIM(subcat)      AS subcat,
             TRIM(maintenance) AS maintenance
         FROM bronze.erp_px_cat_g1v2;
+        SET @rows_loaded = @@ROWCOUNT;
         SET @end_time = SYSDATETIME();
+        EXEC dwh_audit.usp_log_etl @run_id, 'silver', @current_table, @rows_loaded, @start_time, @end_time, 'SUCCESS', NULL;
+        PRINT '>> Rows Loaded  : ' + CAST(@rows_loaded AS NVARCHAR(20));
         PRINT '>> Load Duration: ' + CAST(DATEDIFF(MILLISECOND, @start_time, @end_time) AS NVARCHAR(20)) + ' ms';
         PRINT '>> -------------';
 
@@ -342,12 +375,26 @@ BEGIN
         PRINT '================================================';
     END TRY
     BEGIN CATCH
+        SET @err_msg   = ERROR_MESSAGE();
+        SET @err_num   = ERROR_NUMBER();
+        SET @err_state = ERROR_STATE();
+        SET @err_line  = ERROR_LINE();
+        SET @end_time  = SYSDATETIME();
+        SET @current_table = ISNULL(@current_table, 'silver.load_silver');
+        SET @start_time    = ISNULL(@start_time, ISNULL(@batch_start_time, @end_time));
+
+        IF XACT_STATE() <> 0
+            ROLLBACK TRANSACTION;
+
+        EXEC dwh_audit.usp_log_etl @run_id, 'silver', @current_table, 0, @start_time, @end_time, 'FAILED', @err_msg;
+
         PRINT '================================================';
         PRINT 'ERROR OCCURRED DURING LOADING SILVER LAYER';
-        PRINT 'Error Message : ' + ERROR_MESSAGE();
-        PRINT 'Error Number  : ' + CAST(ERROR_NUMBER() AS NVARCHAR(20));
-        PRINT 'Error State   : ' + CAST(ERROR_STATE() AS NVARCHAR(20));
-        PRINT 'Error Line    : ' + CAST(ERROR_LINE() AS NVARCHAR(20));
+        PRINT 'Failed Table  : ' + @current_table;
+        PRINT 'Error Message : ' + @err_msg;
+        PRINT 'Error Number  : ' + CAST(@err_num AS NVARCHAR(20));
+        PRINT 'Error State   : ' + CAST(@err_state AS NVARCHAR(20));
+        PRINT 'Error Line    : ' + CAST(@err_line AS NVARCHAR(20));
         PRINT '================================================';
         THROW;
     END CATCH

@@ -1,0 +1,3 @@
+# Preserve exact CRLF line endings on source CSV datasets for consistent BULK INSERT across platforms
+*.csv -text
+*.sql text eol=lf
